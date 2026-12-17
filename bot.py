@@ -312,10 +312,6 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await message.reply_text(f"Không lấy được nội dung: Lỗi kết nối ({exc}).")
         return
 
-    header = f"{title}\n\n" if title else ""
-    for chunk in split_message(f"{header}{body}"):
-        await message.reply_text(chunk, disable_web_page_preview=True)
-
     gdoc_url: str = context.bot_data.get("gdoc_webhook_url", "")
     if gdoc_url:
         try:
@@ -329,7 +325,12 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         except (ValueError, httpx.HTTPError) as exc:
             await message.reply_text(f"Lưu vào Google Doc thất bại: {exc}")
         else:
-            await message.reply_text("Đã lưu nội dung vào Google Doc.")
+            await message.reply_text("Đã ghi vào Google Doc.")
+            return
+
+    header = f"{title}\n\n" if title else ""
+    for chunk in split_message(f"{header}{body}"):
+        await message.reply_text(chunk, disable_web_page_preview=True)
 
 
 def main() -> None:

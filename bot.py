@@ -235,6 +235,35 @@ def split_message(text: str, limit: int = TELEGRAM_CHUNK_SIZE) -> list[str]:
     return chunks
 
 
+async def append_to_google_doc(
+    webhook_url: str,
+    title: str | None,
+    url: str,
+    body: str,
+    secret: str = "",
+) -> None:
+    """Post extracted content to a Google Apps Script Web App to append into a Google Doc."""
+    payload = {
+        "secret": secret,
+        "title": title or "",
+        "url": url,
+        "content": body,
+    }
+    async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=True) as client:
+        resp = await client.post(webhook_url, json=payload)
+
+    if resp.status_code >= 400:
+        raise ValueError(f"Google Apps Script trả về HTTP {resp.status_code}.")
+    try:
+        result = resp.json()
+    except ValueError as exc:
+        raise ValueError(
+            "Google Apps Script không trả về JSON (hãy kiểm tra quyền truy cập Web App là 'Anyone')."
+        ) from exc
+    if not result.get("ok"):
+        raise ValueError(result.get("error") or "Lỗi không xác định từ Google Apps Script.")
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not update.message or not user:
@@ -287,6 +316,21 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     for chunk in split_message(f"{header}{body}"):
         await message.reply_text(chunk, disable_web_page_preview=True)
 
+    gdoc_url: str = context.bot_data.get("gdoc_webhook_url", "")
+    if gdoc_url:
+        try:
+            await append_to_google_doc(
+                gdoc_url,
+                title,
+                final_url,
+                body,
+                secret=context.bot_data.get("gdoc_secret", ""),
+            )
+        except (ValueError, httpx.HTTPError) as exc:
+            await message.reply_text(f"Lưu vào Google Doc thất bại: {exc}")
+        else:
+            await message.reply_text("Đã lưu nội dung vào Google Doc.")
+
 
 def main() -> None:
     load_dotenv(Path(__file__).with_name(".env"))
@@ -300,6 +344,8 @@ def main() -> None:
 
     app = Application.builder().token(token).build()
     app.bot_data["allowed_ids"] = allowed_ids
+    app.bot_data["gdoc_webhook_url"] = os.environ.get("GDOC_WEBHOOK_URL", "").strip()
+    app.bot_data["gdoc_secret"] = os.environ.get("GDOC_SECRET", "").strip()
     app.add_handler(CommandHandler(["start", "help"], start_command))
     app.add_handler(CommandHandler("id", id_command))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_link_message))

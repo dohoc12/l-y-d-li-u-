@@ -6,7 +6,7 @@ import os
 import re
 import socket
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 import lxml.html
@@ -166,15 +166,17 @@ async def fetch_page(url: str) -> tuple[str, bytes, str]:
     raise ValueError("Quá nhiều lần chuyển hướng (redirect).")
 
 
-def _extract_telegram_post(raw: bytes) -> tuple[str | None, str]:
+def _extract_telegram_post(raw: bytes, widget_only: bool = False) -> tuple[str | None, str]:
     """Extract Telegram post text from widget markup or OpenGraph meta tags on t.me pages."""
-    doc = lxml.html.fromstring(raw)
+    doc = lxml.html.fromstring(raw, parser=lxml.html.HTMLParser(encoding="utf-8"))
     title = doc.xpath('string(//meta[@property="og:title"]/@content)').strip() or None
     widgets = doc.xpath('//*[contains(@class, "tgme_widget_message_text")]')
     if widgets:
         for br in widgets[0].xpath(".//br"):
             br.text = "\n"
         text = widgets[0].text_content().strip()
+    elif widget_only:
+        return None, ""
     else:
         text = doc.xpath('string(//meta[@property="og:description"]/@content)').strip()
     if not text:
@@ -198,6 +200,7 @@ def extract_content(raw: bytes, url: str, content_type: str) -> tuple[str | None
         url=url,
         include_comments=False,
         include_tables=True,
+        favor_recall=True,
         with_metadata=True,
     )
     text = (doc.text if doc and doc.text else "").strip()
@@ -233,6 +236,26 @@ def split_message(text: str, limit: int = TELEGRAM_CHUNK_SIZE) -> list[str]:
         chunks.append(text[:cut].rstrip())
         text = text[cut:].lstrip()
     return chunks
+
+
+async def fetch_and_extract(url: str) -> tuple[str, str | None, str]:
+    """Fetch URL and extract content, preferring ?embed=1 for untruncated public t.me posts."""
+    parts = urlsplit(url)
+    if (parts.hostname or "").lower() in TELEGRAM_HOSTS:
+        segs = [s for s in parts.path.split("/") if s]
+        if len(segs) >= 2 and segs[-1].isdigit() and "embed=1" not in parts.query:
+            embed_url = urlunsplit((parts.scheme, parts.netloc, parts.path, "embed=1", ""))
+            try:
+                _, embed_raw, embed_ctype = await fetch_page(embed_url)
+                if embed_ctype != "text/plain":
+                    title, text = await asyncio.to_thread(_extract_telegram_post, embed_raw, True)
+                    if text:
+                        return url, title, text
+            except (ValueError, httpx.HTTPError):
+                pass
+    final_url, raw, content_type = await fetch_page(url)
+    title, body = await asyncio.to_thread(extract_content, raw, final_url, content_type)
+    return final_url, title, body
 
 
 async def append_to_google_doc(
@@ -293,24 +316,33 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
-    url = extract_first_url(message)
-    if not url:
-        await message.reply_text("Hãy gửi kèm một đường link http:// hoặc https:// hợp lệ.")
-        return
+    forwarded_text = (
+        (message.text or message.caption or "").strip()
+        if getattr(message, "forward_origin", None)
+        else ""
+    )
+    if forwarded_text:
+        final_url, title, body = "", None, forwarded_text
+        truncated_tg = False
+    else:
+        url = extract_first_url(message)
+        if not url:
+            await message.reply_text("Hãy gửi kèm một link http/https hoặc Forward trực tiếp bài viết Telegram vào đây.")
+            return
 
-    await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.TYPING)
-    try:
-        final_url, raw, content_type = await fetch_page(url)
-        title, body = await asyncio.to_thread(extract_content, raw, final_url, content_type)
-    except ValueError as exc:
-        await message.reply_text(f"Không lấy được nội dung: {exc}")
-        return
-    except httpx.TimeoutException:
-        await message.reply_text("Không lấy được nội dung: Hết thời gian chờ kết nối tới trang.")
-        return
-    except httpx.HTTPError as exc:
-        await message.reply_text(f"Không lấy được nội dung: Lỗi kết nối ({exc}).")
-        return
+        await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.TYPING)
+        try:
+            final_url, title, body = await fetch_and_extract(url)
+        except ValueError as exc:
+            await message.reply_text(f"Không lấy được nội dung: {exc}")
+            return
+        except httpx.TimeoutException:
+            await message.reply_text("Không lấy được nội dung: Hết thời gian chờ kết nối tới trang.")
+            return
+        except httpx.HTTPError as exc:
+            await message.reply_text(f"Không lấy được nội dung: Lỗi kết nối ({exc}).")
+            return
+        truncated_tg = (urlsplit(final_url).hostname or "").lower() in TELEGRAM_HOSTS and body.endswith("…")
 
     gdoc_url: str = context.bot_data.get("gdoc_webhook_url", "")
     if gdoc_url:
@@ -325,7 +357,13 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         except (ValueError, httpx.HTTPError) as exc:
             await message.reply_text(f"Lưu vào Google Doc thất bại: {exc}")
         else:
-            await message.reply_text("Đã ghi vào Google Doc.")
+            if truncated_tg:
+                await message.reply_text(
+                    "Đã ghi vào Google Doc (lưu ý: kênh Telegram này chặn xem trước web nên bị cắt ở ~1024 ký tự; "
+                    "hãy Forward trực tiếp bài viết vào bot để lưu đầy đủ)."
+                )
+            else:
+                await message.reply_text("Đã ghi vào Google Doc.")
             return
 
     header = f"{title}\n\n" if title else ""

@@ -38,6 +38,44 @@ REQUEST_HEADERS = {
 ALLOWED_CONTENT_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
 TELEGRAM_HOSTS = {"t.me", "www.t.me", "telegram.me", "www.telegram.me", "telegram.dog"}
 
+_http_client: httpx.AsyncClient | None = None
+_mtproto_client: TelegramClient | None = None
+_mtproto_cfg_active: tuple[int, str, str] | None = None
+_mtproto_lock: asyncio.Lock | None = None
+
+
+def _get_mtproto_lock() -> asyncio.Lock:
+    global _mtproto_lock
+    if _mtproto_lock is None:
+        _mtproto_lock = asyncio.Lock()
+    return _mtproto_lock
+
+
+def get_http_client() -> httpx.AsyncClient:
+    """Reuse a single HTTP client with keep-alive connections to avoid repeated TLS handshakes."""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(15.0),
+            headers=REQUEST_HEADERS,
+            follow_redirects=False,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _http_client
+
+
+async def close_shared_clients(_: Application | None = None) -> None:
+    """Close shared HTTP and MTProto clients on shutdown."""
+    global _http_client, _mtproto_client, _mtproto_cfg_active
+    if _http_client is not None and not _http_client.is_closed:
+        await _http_client.aclose()
+    _http_client = None
+    if _mtproto_client is not None:
+        if _mtproto_client.is_connected():
+            await _mtproto_client.disconnect()
+        _mtproto_client = None
+    _mtproto_cfg_active = None
+
 
 def load_dotenv(path: Path) -> None:
     """Load simple KEY=VALUE pairs from a .env file without overriding existing env vars."""
@@ -132,38 +170,34 @@ async def validate_public_url(url: str) -> str:
 async def fetch_page(url: str) -> tuple[str, bytes, str]:
     """Fetch static HTML or plain text with redirect SSRF checks and a 2 MB download cap."""
     current_url = await validate_public_url(url)
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(15.0),
-        headers=REQUEST_HEADERS,
-        follow_redirects=False,
-    ) as client:
-        for _ in range(MAX_REDIRECTS + 1):
-            async with client.stream("GET", current_url) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("location")
-                    if not location:
-                        raise ValueError("Trang chuyển hướng nhưng thiếu đích đến.")
-                    current_url = await validate_public_url(urljoin(current_url, location))
-                    continue
+    client = get_http_client()
+    for _ in range(MAX_REDIRECTS + 1):
+        async with client.stream("GET", current_url, follow_redirects=False) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location")
+                if not location:
+                    raise ValueError("Trang chuyển hướng nhưng thiếu đích đến.")
+                current_url = await validate_public_url(urljoin(current_url, location))
+                continue
 
-                if resp.status_code >= 400:
-                    raise ValueError(f"Trang trả về lỗi HTTP {resp.status_code}.")
+            if resp.status_code >= 400:
+                raise ValueError(f"Trang trả về lỗi HTTP {resp.status_code}.")
 
-                content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                if content_type and content_type not in ALLOWED_CONTENT_TYPES:
-                    raise ValueError(
-                        f"Chỉ hỗ trợ trang web/text tĩnh, chưa hỗ trợ định dạng: {content_type}"
-                    )
+            content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type and content_type not in ALLOWED_CONTENT_TYPES:
+                raise ValueError(
+                    f"Chỉ hỗ trợ trang web/text tĩnh, chưa hỗ trợ định dạng: {content_type}"
+                )
 
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in resp.aiter_bytes():
-                    total += len(chunk)
-                    if total > MAX_DOWNLOAD_BYTES:
-                        raise ValueError("Nội dung trang vượt quá giới hạn 2 MB.")
-                    chunks.append(chunk)
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise ValueError("Nội dung trang vượt quá giới hạn 2 MB.")
+                chunks.append(chunk)
 
-                return current_url, b"".join(chunks), content_type
+            return current_url, b"".join(chunks), content_type
 
     raise ValueError("Quá nhiều lần chuyển hướng (redirect).")
 
@@ -255,27 +289,42 @@ def parse_telegram_post_ref(url: str) -> tuple[str | int, int] | None:
     return None
 
 
+async def get_mtproto_client(mtproto_cfg: tuple[int, str, str]) -> TelegramClient:
+    """Return a persistent, connected TelegramClient so requests avoid ~1.7s reconnect overhead."""
+    global _mtproto_client, _mtproto_cfg_active
+    async with _get_mtproto_lock():
+        if _mtproto_client is not None and _mtproto_cfg_active == mtproto_cfg and _mtproto_client.is_connected():
+            return _mtproto_client
+
+        if _mtproto_client is not None and _mtproto_client.is_connected():
+            await _mtproto_client.disconnect()
+
+        api_id, api_hash, session_string = mtproto_cfg
+        client = TelegramClient(
+            StringSession(session_string),
+            api_id,
+            api_hash,
+            connection_retries=2,
+            request_retries=2,
+        )
+        await asyncio.wait_for(client.connect(), timeout=15.0)
+        if not await client.is_user_authorized():
+            await client.disconnect()
+            raise ValueError("TG_SESSION_STRING không hợp lệ hoặc đã hết hạn.")
+
+        _mtproto_client = client
+        _mtproto_cfg_active = mtproto_cfg
+        return client
+
+
 async def fetch_telegram_via_mtproto(
     entity: str | int,
     msg_id: int,
     mtproto_cfg: tuple[int, str, str],
 ) -> tuple[str | None, str]:
-    """Fetch full untruncated Telegram post text using Telethon StringSession."""
-    api_id, api_hash, session_string = mtproto_cfg
-    client = TelegramClient(
-        StringSession(session_string),
-        api_id,
-        api_hash,
-        connection_retries=2,
-        request_retries=2,
-    )
-    await asyncio.wait_for(client.connect(), timeout=15.0)
-    try:
-        if not await client.is_user_authorized():
-            raise ValueError("TG_SESSION_STRING không hợp lệ hoặc đã hết hạn.")
-        msg = await asyncio.wait_for(client.get_messages(entity, ids=msg_id), timeout=15.0)
-    finally:
-        await client.disconnect()
+    """Fetch full untruncated Telegram post text using persistent Telethon StringSession."""
+    client = await get_mtproto_client(mtproto_cfg)
+    msg = await asyncio.wait_for(client.get_messages(entity, ids=msg_id), timeout=15.0)
 
     text = (getattr(msg, "message", None) or "").strip()
     if not text:
@@ -287,9 +336,13 @@ async def fetch_and_extract(
     url: str,
     mtproto_cfg: tuple[int, str, str] | None = None,
 ) -> tuple[str, str | None, str]:
-    """Fetch URL and extract content, preferring ?embed=1 or MTProto for full t.me posts."""
+    """Fetch URL and extract content; use MTProto directly when configured for fast full t.me posts."""
     ref = parse_telegram_post_ref(url)
     if ref is not None:
+        if mtproto_cfg is not None:
+            title, text = await fetch_telegram_via_mtproto(ref[0], ref[1], mtproto_cfg)
+            return url, title, text
+
         parts = urlsplit(url)
         if "embed=1" not in parts.query and "/c/" not in parts.path:
             embed_url = urlunsplit((parts.scheme, parts.netloc, parts.path, "embed=1", ""))
@@ -301,9 +354,6 @@ async def fetch_and_extract(
                         return url, title, text
             except (ValueError, httpx.HTTPError):
                 pass
-        if mtproto_cfg is not None:
-            title, text = await fetch_telegram_via_mtproto(ref[0], ref[1], mtproto_cfg)
-            return url, title, text
 
     final_url, raw, content_type = await fetch_page(url)
     title, body = await asyncio.to_thread(extract_content, raw, final_url, content_type)
@@ -324,8 +374,7 @@ async def append_to_google_doc(
         "url": url,
         "content": body,
     }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=True) as client:
-        resp = await client.post(webhook_url, json=payload)
+    resp = await get_http_client().post(webhook_url, json=payload, follow_redirects=True)
 
     if resp.status_code >= 400:
         raise ValueError(f"Google Apps Script trả về HTTP {resp.status_code}.")
@@ -343,9 +392,28 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     user = update.effective_user
     if not update.message or not user:
         return
+
+    allowed_ids: set[int] = context.bot_data.get("allowed_ids", set())
+    if not is_user_allowed(user.id, allowed_ids):
+        await update.message.reply_text(
+            f"Bạn chưa được cấp quyền dùng bot này.\n"
+            f"Telegram User ID của bạn: {user.id}"
+        )
+        return
+
+    get_http_client()
+    mtproto_cfg = context.bot_data.get("mtproto_cfg")
+    mtproto_note = ""
+    if mtproto_cfg is not None:
+        try:
+            await get_mtproto_client(mtproto_cfg)
+        except Exception as exc:
+            mtproto_note = f"\nCảnh báo kết nối Telegram MTProto: {exc}"
+
+    gdoc_note = "và tự động lưu vào Google Doc" if context.bot_data.get("gdoc_webhook_url") else ""
+    context.bot_data.setdefault("started_users", set()).add(user.id)
     await update.message.reply_text(
-        f"Xin chào! Gửi cho tôi một link bài viết/trang web (http/https), tôi sẽ trích xuất nội dung chính.\n"
-        f"Telegram User ID của bạn: {user.id}"
+        f"Bot đã sẵn sàng! Hãy gửi link (http/https) hoặc Forward bài viết để trích xuất nội dung {gdoc_note}.{mtproto_note}"
     )
 
 
@@ -366,6 +434,10 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"Bạn chưa được cấp quyền dùng bot này.\n"
             f"Nếu bạn là chủ bot, hãy thêm ID {user.id} vào ALLOWED_USER_IDS trong file .env."
         )
+        return
+
+    if user.id not in context.bot_data.get("started_users", set()):
+        await message.reply_text("Bot chưa được kích hoạt. Hãy gửi /start trước để khởi động bot rồi mới gửi link.")
         return
 
     forwarded_text = (
@@ -436,8 +508,9 @@ def main() -> None:
     if not allowed_ids:
         logger.warning("ALLOWED_USER_IDS đang trống: mọi yêu cầu lấy link sẽ bị từ chối cho tới khi cấu hình ID.")
 
-    app = Application.builder().token(token).build()
+    app = Application.builder().token(token).post_shutdown(close_shared_clients).build()
     app.bot_data["allowed_ids"] = allowed_ids
+    app.bot_data["started_users"] = set()
     app.bot_data["gdoc_webhook_url"] = os.environ.get("GDOC_WEBHOOK_URL", "").strip()
     app.bot_data["gdoc_secret"] = os.environ.get("GDOC_SECRET", "").strip()
     api_id_raw = os.environ.get("TG_API_ID", "").strip()

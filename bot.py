@@ -14,6 +14,8 @@ import trafilatura
 from telegram import Message, MessageEntity, Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telethon import TelegramClient
+from telethon.sessions import StringSession
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -238,12 +240,58 @@ def split_message(text: str, limit: int = TELEGRAM_CHUNK_SIZE) -> list[str]:
     return chunks
 
 
-async def fetch_and_extract(url: str) -> tuple[str, str | None, str]:
-    """Fetch URL and extract content, preferring ?embed=1 for untruncated public t.me posts."""
+def parse_telegram_post_ref(url: str) -> tuple[str | int, int] | None:
+    """Parse public or private t.me post URL into (entity, message_id)."""
     parts = urlsplit(url)
-    if (parts.hostname or "").lower() in TELEGRAM_HOSTS:
-        segs = [s for s in parts.path.split("/") if s]
-        if len(segs) >= 2 and segs[-1].isdigit() and "embed=1" not in parts.query:
+    if (parts.hostname or "").lower() not in TELEGRAM_HOSTS:
+        return None
+    segs = [s for s in parts.path.split("/") if s]
+    if segs and segs[0] == "s":
+        segs = segs[1:]
+    if len(segs) >= 3 and segs[0] == "c" and segs[1].isdigit() and segs[2].isdigit():
+        return int(f"-100{segs[1]}"), int(segs[2])
+    if len(segs) >= 2 and segs[1].isdigit():
+        return segs[0], int(segs[1])
+    return None
+
+
+async def fetch_telegram_via_mtproto(
+    entity: str | int,
+    msg_id: int,
+    mtproto_cfg: tuple[int, str, str],
+) -> tuple[str | None, str]:
+    """Fetch full untruncated Telegram post text using Telethon StringSession."""
+    api_id, api_hash, session_string = mtproto_cfg
+    client = TelegramClient(
+        StringSession(session_string),
+        api_id,
+        api_hash,
+        connection_retries=2,
+        request_retries=2,
+    )
+    await asyncio.wait_for(client.connect(), timeout=15.0)
+    try:
+        if not await client.is_user_authorized():
+            raise ValueError("TG_SESSION_STRING không hợp lệ hoặc đã hết hạn.")
+        msg = await asyncio.wait_for(client.get_messages(entity, ids=msg_id), timeout=15.0)
+    finally:
+        await client.disconnect()
+
+    text = (getattr(msg, "message", None) or "").strip()
+    if not text:
+        raise ValueError("Không lấy được nội dung bài viết Telegram (bài chỉ chứa media hoặc đã bị xóa).")
+    return None, text
+
+
+async def fetch_and_extract(
+    url: str,
+    mtproto_cfg: tuple[int, str, str] | None = None,
+) -> tuple[str, str | None, str]:
+    """Fetch URL and extract content, preferring ?embed=1 or MTProto for full t.me posts."""
+    ref = parse_telegram_post_ref(url)
+    if ref is not None:
+        parts = urlsplit(url)
+        if "embed=1" not in parts.query and "/c/" not in parts.path:
             embed_url = urlunsplit((parts.scheme, parts.netloc, parts.path, "embed=1", ""))
             try:
                 _, embed_raw, embed_ctype = await fetch_page(embed_url)
@@ -253,6 +301,10 @@ async def fetch_and_extract(url: str) -> tuple[str, str | None, str]:
                         return url, title, text
             except (ValueError, httpx.HTTPError):
                 pass
+        if mtproto_cfg is not None:
+            title, text = await fetch_telegram_via_mtproto(ref[0], ref[1], mtproto_cfg)
+            return url, title, text
+
     final_url, raw, content_type = await fetch_page(url)
     title, body = await asyncio.to_thread(extract_content, raw, final_url, content_type)
     return final_url, title, body
@@ -332,7 +384,10 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.TYPING)
         try:
-            final_url, title, body = await fetch_and_extract(url)
+            final_url, title, body = await fetch_and_extract(
+                url,
+                mtproto_cfg=context.bot_data.get("mtproto_cfg"),
+            )
         except ValueError as exc:
             await message.reply_text(f"Không lấy được nội dung: {exc}")
             return
@@ -385,6 +440,14 @@ def main() -> None:
     app.bot_data["allowed_ids"] = allowed_ids
     app.bot_data["gdoc_webhook_url"] = os.environ.get("GDOC_WEBHOOK_URL", "").strip()
     app.bot_data["gdoc_secret"] = os.environ.get("GDOC_SECRET", "").strip()
+    api_id_raw = os.environ.get("TG_API_ID", "").strip()
+    api_hash = os.environ.get("TG_API_HASH", "").strip()
+    session_str = os.environ.get("TG_SESSION_STRING", "").strip()
+    app.bot_data["mtproto_cfg"] = (
+        (int(api_id_raw), api_hash, session_str)
+        if api_id_raw.isdigit() and api_hash and session_str
+        else None
+    )
     app.add_handler(CommandHandler(["start", "help"], start_command))
     app.add_handler(CommandHandler("id", id_command))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_link_message))
